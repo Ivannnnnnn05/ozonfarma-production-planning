@@ -1,8 +1,5 @@
 from pathlib import Path
 import math
-from io import BytesIO
-import hashlib
-import re
 import json
 import joblib
 import pandas as pd
@@ -120,222 +117,6 @@ def assess(values, bundle, threshold):
                          else "Стандартная проверка проекта расписания")}
 
 
-# File format: identifiers plus exactly the original model input fields.
-REQUIRED = ["batch_id", "planning_month"] + list(FIELD)
-OPTIONAL = ["sku_code", "campaign_id", "planned_start", "planned_finish"]
-MAX_ROWS = 5000
-RESULT_FIELDS = ["risk_pct", "risk", "launch_gate", "blockers", "recommendation"]
-
-
-def read_schedule(payload, filename):
-    if len(payload) > 10 * 1024 * 1024:
-        raise ValueError("Размер файла превышает 10 МБ.")
-    if filename.lower().endswith(".csv"):
-        for encoding in ("utf-8-sig", "cp1251"):
-            try:
-                frame = pd.read_csv(BytesIO(payload), sep=None, engine="python",
-                                    encoding=encoding, dtype=str, keep_default_na=False)
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            raise ValueError("Не удалось определить кодировку CSV.")
-    elif filename.lower().endswith(".xlsx"):
-        with pd.ExcelFile(BytesIO(payload), engine="openpyxl") as book:
-            sheet = "Расписание" if "Расписание" in book.sheet_names else book.sheet_names[0]
-            frame = pd.read_excel(book, sheet_name=sheet, dtype=str, keep_default_na=False)
-    else:
-        raise ValueError("Допустимы только CSV и XLSX.")
-    frame.columns = [str(c).strip() for c in frame.columns]
-    missing = [c for c in REQUIRED if c not in frame.columns]
-    if missing:
-        raise ValueError("Отсутствуют обязательные столбцы: " + ", ".join(missing))
-    if any(c in frame.columns for c in RESULT_FIELDS):
-        raise ValueError("Загрузите исходное расписание, а не файл с результатами.")
-    if not 1 <= len(frame) <= MAX_ROWS:
-        raise ValueError(f"Допустимо от 1 до {MAX_ROWS} позиций.")
-    return frame[[c for c in REQUIRED + OPTIONAL if c in frame]].copy()
-
-
-def validate_schedule(frame):
-    data = frame.copy()
-    errors = []
-    def add(i, reason):
-        errors.append({"Строка файла": i + 2, "Серия": str(data.iloc[i]["batch_id"]), "Ошибка": reason})
-    for c in data.columns:
-        data[c] = data[c].astype(str).str.strip()
-    ids = data["batch_id"]
-    duplicate_ids = ids.duplicated(keep=False)
-    for i in range(len(data)):
-        row = data.iloc[i]
-        if not ids.iloc[i] or len(ids.iloc[i]) > 120:
-            add(i, "Требуется идентификатор серии (до 120 символов).")
-        elif duplicate_ids.iloc[i]:
-            add(i, "Идентификатор серии повторяется.")
-        if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", row["planning_month"]):
-            add(i, "Месяц должен иметь формат ГГГГ-ММ.")
-    if data["planning_month"].nunique() != 1:
-        add(0, "В одном файле должно быть расписание одного месяца.")
-    for key in NUM:
-        data[key] = pd.to_numeric(data[key].str.replace(",", ".", regex=False), errors="coerce")
-    data["quality_pending_at_draft"] = pd.to_numeric(data["quality_pending_at_draft"], errors="coerce")
-    for i, values in enumerate(data[list(FIELD)].to_dict("records")):
-        for reason in validate(values):
-            add(i, reason)
-    if errors:
-        return None, pd.DataFrame(errors)
-    for k, (lo, _, _) in NUM.items():
-        if isinstance(lo, int):
-            data[k] = data[k].astype(int)
-    data["quality_pending_at_draft"] = data["quality_pending_at_draft"].astype(int)
-    return data, pd.DataFrame()
-
-
-def score_schedule(data, bundle):
-    # Existing fitted Pipeline, in the original feature order. No fit or calibration.
-    scores = bundle["pipeline"].predict_proba(data[bundle["features"]])[:, 1]
-    result = data.copy()
-    result["risk_pct"] = scores * 100
-    reasons = []
-    for row in result.to_dict("records"):
-        items = []
-        if row["raw_coverage_pct"] < 100:
-            items.append("Сырьё обеспечено не полностью")
-        if row["packaging_coverage_pct"] < 100:
-            items.append("Упаковка обеспечена не полностью")
-        if row["quality_pending_at_draft"] == 1:
-            items.append("Статус качества не подтверждён")
-        reasons.append("; ".join(items))
-    result["blockers"] = reasons
-    result["launch_gate"] = result["blockers"].map(lambda x: "Не выполнены" if x else "Выполнены по данным")
-    return result
-
-
-def classify_schedule(scored, threshold):
-    result = scored.copy()
-    result["risk"] = result["risk_pct"].map(lambda x: "Повышенный" if x >= threshold * 100 else "Ниже порога")
-    result["recommendation"] = [
-        "Не допускать до подтверждения готовности" if b else
-        "Дополнительная проверка проекта" if r == "Повышенный" else "Стандартная проверка проекта"
-        for b, r in zip(result["blockers"], result["risk"])
-    ]
-    return result.sort_values(["risk_pct", "batch_id"], ascending=[False, True])
-
-
-def safe_export(frame, fmt):
-    # Avoid spreadsheet formula injection from externally supplied strings.
-    clean = frame.copy()
-    for c in clean.select_dtypes(include=["object", "string"]).columns:
-        clean[c] = clean[c].map(lambda v: "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v)
-    if fmt == "csv":
-        return clean.to_csv(index=False, sep=";").encode("utf-8-sig")
-    out = BytesIO()
-    with pd.ExcelWriter(out, engine="openpyxl") as writer:
-        clean.to_excel(writer, sheet_name="Результаты", index=False)
-        sheet = writer.sheets["Результаты"]
-        sheet.freeze_panes = "C2"
-        sheet.auto_filter.ref = sheet.dimensions
-        for cell in sheet[1]:
-            from openpyxl.styles import Font, PatternFill
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = PatternFill("solid", fgColor="244463")
-        for cells in sheet.columns:
-            letter = cells[0].column_letter
-            sheet.column_dimensions[letter].width = min(54, max(14, len(str(cells[0].value)) + 3))
-    return out.getvalue()
-
-
-def batch_page(bundle):
-    st.subheader("Массовый анализ проекта расписания")
-    st.caption("Одна строка — одна производственная серия; загрузите проект на один месяц. Риск и условия запуска оцениваются отдельно.")
-    a, b = st.columns(2)
-    with a:
-        st.download_button("Шаблон Excel", (ROOT / "schedule_template.xlsx").read_bytes(),
-                           "schedule_template.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    with b:
-        st.download_button("Пример CSV (октябрь 2025)", (ROOT / "schedule_example.csv").read_bytes(),
-                           "schedule_example.csv", "text/csv")
-    source = st.radio("Источник расписания", ["Демонстрационное расписание", "Загрузить файл"], horizontal=True, key="batch_source")
-    if source == "Демонстрационное расписание":
-        payload = (ROOT / "schedule_example.csv").read_bytes()
-        filename = "schedule_example.csv"
-        st.caption("Смоделированные позиции октября 2025 года; не фактическая выгрузка предприятия.")
-    else:
-        st.caption("Публичная демонстрация: не загружайте конфиденциальные производственные данные.")
-        upload = st.file_uploader("Расписание (XLSX или CSV, до 10 МБ)", type=["xlsx", "csv"])
-        if upload is None:
-            return
-        payload, filename = upload.getvalue(), upload.name
-    digest = hashlib.sha256(payload).hexdigest() + filename.lower()
-    modes = {"Оптимальный порог (F1)": float(bundle["threshold_f1"]), "Стандартный (0,50)": .5}
-    mode = st.selectbox("Порог классификации", list(modes), key="batch_threshold")
-    if st.button("Рассчитать риски по расписанию", type="primary", key="batch_run"):
-        st.session_state.pop("batch_scored", None)
-        st.session_state.pop("batch_errors", None)
-        st.session_state["batch_digest"] = digest
-        try:
-            frame = read_schedule(payload, filename)
-            valid, errors = validate_schedule(frame)
-            if valid is None:
-                st.session_state["batch_errors"] = errors
-            else:
-                with st.spinner("Расчёт оценок риска..."):
-                    st.session_state["batch_scored"] = score_schedule(valid, bundle)
-        except Exception as e:
-            st.session_state["batch_errors"] = str(e)
-    if st.session_state.get("batch_digest") != digest:
-        return
-    if "batch_errors" in st.session_state:
-        errors = st.session_state["batch_errors"]
-        st.error("Файл не принят. Исправьте ошибки и повторите расчёт.")
-        if isinstance(errors, pd.DataFrame):
-            st.dataframe(errors, hide_index=True)
-            st.download_button("Скачать список ошибок", safe_export(errors, "csv"), "schedule_errors.csv", "text/csv")
-        else:
-            st.write(errors)
-        return
-    if "batch_scored" not in st.session_state:
-        return
-    result = classify_schedule(st.session_state["batch_scored"], modes[mode])
-    st.subheader("Результаты · " + str(result["planning_month"].iloc[0]))
-    flagged = result["risk"].eq("Повышенный")
-    blocked = result["launch_gate"].eq("Не выполнены")
-    cols = st.columns(4)
-    for col, label, value in zip(cols, ["Всего серий", "Повышенный риск", "Условия не выполнены", "Стандартная проверка"],
-                                [len(result), flagged.sum(), blocked.sum(), (~flagged & ~blocked).sum()]):
-        col.metric(label, str(value))
-    st.caption("Группы риска и невыполненных условий могут пересекаться. Порог: " + f"{modes[mode]:.0%}.")
-    c1, c2, c3, c4 = st.columns(4)
-    sites = c1.multiselect("Площадка", sorted(result["site"].unique()), key="site_filter", placeholder="Все площадки")
-    risks = c2.multiselect("Риск", ["Повышенный", "Ниже порога"], key="risk_filter", placeholder="Все уровни")
-    gates = c3.multiselect("Условия запуска", ["Не выполнены", "Выполнены по данным"], key="gate_filter", placeholder="Все статусы")
-    sort = c4.selectbox("Сортировка", ["Риск: по убыванию", "Риск: по возрастанию", "Сначала ограничения запуска"], key="sort_filter")
-    query = st.text_input("Поиск по серии", key="series_search").strip()
-    visible = result.copy()
-    for col, vals in [("site", sites), ("risk", risks), ("launch_gate", gates)]:
-        if vals:
-            visible = visible[visible[col].isin(vals)]
-    if query:
-        visible = visible[visible["batch_id"].str.contains(query, case=False, regex=False)]
-    if sort == "Риск: по возрастанию":
-        visible = visible.sort_values(["risk_pct", "batch_id"])
-    elif sort == "Сначала ограничения запуска":
-        visible = visible.assign(_blocked=visible["blockers"].ne("")).sort_values(["_blocked", "risk_pct"], ascending=False).drop(columns="_blocked")
-    st.caption(f"Показано {len(visible)} из {len(result)} серий.")
-    display = ["batch_id", "site", "dosage_form", "risk_pct", "risk", "launch_gate", "blockers", "recommendation"]
-    st.dataframe(visible[display], hide_index=True, height=355, column_config={
-        "batch_id": "Серия", "site": "Площадка", "dosage_form": "Форма",
-        "risk_pct": st.column_config.ProgressColumn("Оценка риска, %", min_value=0., max_value=100., format="%.1f"),
-        "risk": "Риск", "launch_gate": "Условия запуска", "blockers": "Причины", "recommendation": "Действие ПДО"
-    })
-    scope = st.radio("Выгрузить", ["Все результаты", "После фильтрации"], horizontal=True, key="export_scope")
-    export = result if scope == "Все результаты" else visible
-    c1, c2 = st.columns(2)
-    c1.download_button("Скачать результаты Excel", safe_export(export, "xlsx"), "schedule_results.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", disabled=export.empty)
-    c2.download_button("Скачать результаты CSV", safe_export(export, "csv"), "schedule_results.csv", "text/csv", disabled=export.empty)
-    st.caption("Оценки на смоделированных данных; не являются калиброванными вероятностями и не заменяют утверждение начальником ПДО.")
-
-
 @st.cache_resource
 def load_bundle():
     # Only the trusted model supplied with this work is loaded.
@@ -353,7 +134,7 @@ def main():
       h3 {font-size:1.04rem !important; padding-bottom:.1rem !important;}
     </style>
     """, unsafe_allow_html=True)
-    st.title("Контроль месячного производственного расписания")
+    st.title("Оценка риска нарушения срока производства")
     st.caption("ПАО «Озон Фармацевтика» · Календарно-ресурсное планирование на месяц · ПДО")
     
     try:
@@ -365,15 +146,6 @@ def main():
         st.error(f"Не удалось загрузить модель или примеры: {e}")
         st.stop()
     st.info(f"Демонстрационная модель: {bundle['model_name']}. Оценка риска не является разрешением на запуск и не заменяет утверждение расписания.")
-    mode = st.radio("Режим работы", ["Месячное расписание", "Индивидуальный анализ серии"], horizontal=True, key="work_mode")
-    if mode == "Месячное расписание":
-        batch_page(bundle)
-    else:
-        individual(bundle, examples)
-
-
-def individual(bundle, examples):
-    st.subheader("Оценка риска нарушения срока производства")
     labels = [x["label"] for x in examples]
     def apply_example():
         item = examples[labels.index(st.session_state["example"])]
@@ -381,7 +153,7 @@ def individual(bundle, examples):
             st.session_state[k] = v
         st.session_state.pop("result", None)
         st.session_state.pop("input_error", None)
-    if "example" not in st.session_state or "site" not in st.session_state:
+    if "example" not in st.session_state:
         st.session_state["example"] = labels[0]
         apply_example()
     st.selectbox("Заполнить параметры демонстрационной серии", labels, key="example", on_change=apply_example,
